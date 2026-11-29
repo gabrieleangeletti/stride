@@ -5,6 +5,7 @@ import "fmt"
 type Provider string
 
 const (
+	ProviderGarmin Provider = "garmin"
 	ProviderStrava Provider = "strava"
 )
 
