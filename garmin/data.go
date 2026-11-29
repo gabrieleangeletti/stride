@@ -3,9 +3,40 @@ package garmin
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/gabrieleangeletti/stride"
 )
+
+type ActivityUUID string
+
+func (u *ActivityUUID) UnmarshalJSON(b []byte) error {
+	value := strings.TrimSpace(string(b))
+
+	switch {
+	case value == "", value == "null", value == `""`:
+		*u = ""
+		return nil
+	case strings.HasPrefix(value, `"`):
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+
+		*u = ActivityUUID(s)
+		return nil
+	}
+
+	var payload struct {
+		UUID string `json:"uuid"`
+	}
+	if err := json.Unmarshal(b, &payload); err != nil {
+		return err
+	}
+
+	*u = ActivityUUID(payload.UUID)
+	return nil
+}
 
 type SimpleActivityType struct {
 	Key    string  `json:"key"`
@@ -25,7 +56,7 @@ type EventType struct {
 
 type ActivitySummary struct {
 	ActivityID              int64               `json:"activityId"`
-	ActivityUUID            string              `json:"activityUUID"`
+	ActivityUUID            ActivityUUID        `json:"activityUUID"`
 	ActivityName            string              `json:"activityName"`
 	Description             string              `json:"description"`
 	StartTimeLocal          GarminLocalDateTime `json:"startTimeLocal"`
@@ -104,7 +135,7 @@ func (a ActivitySummary) ToActivity() (*stride.Activity, error) {
 
 type ActivityDetail struct {
 	ActivityID         int64                `json:"activityId"`
-	ActivityUUID       string               `json:"activityUUID"`
+	ActivityUUID       ActivityUUID         `json:"activityUUID"`
 	ActivityName       string               `json:"activityName"`
 	Description        string               `json:"description"`
 	ParentID           int64                `json:"parentId"`
