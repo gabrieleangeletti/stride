@@ -135,13 +135,17 @@ func FITFileToActivityTimeseries(data []byte) (*ActivityTimeseries, error) {
 	}
 
 	for _, record := range activity.Records {
+		speed := record.SpeedScaled()
+		altitude := record.AltitudeScaled()
+		distance := record.DistanceScaled()
+
 		entry := ActivityTimeseriesEntry{
 			Offset:    int(record.Timestamp.Unix() - startTime.Unix()),
 			HeartRate: Optional[uint8]{Value: record.HeartRate, Valid: record.HeartRate > 0},
 			Cadence:   Optional[uint8]{Value: record.Cadence, Valid: record.Cadence > 0},
-			Velocity:  Optional[uint16]{Value: uint16(record.SpeedScaled()), Valid: !math.IsNaN(record.SpeedScaled())},
-			Altitude:  Optional[float64]{Value: record.AltitudeScaled(), Valid: !math.IsNaN(record.AltitudeScaled())},
-			Distance:  Optional[uint32]{Value: uint32(record.DistanceScaled()), Valid: !math.IsNaN(record.DistanceScaled())},
+			Velocity:  Optional[uint16]{Value: uint16(sanitizeFloat(speed)), Valid: !math.IsNaN(speed)},
+			Altitude:  Optional[float64]{Value: sanitizeFloat(altitude), Valid: !math.IsNaN(altitude)},
+			Distance:  Optional[uint32]{Value: uint32(sanitizeFloat(distance)), Valid: !math.IsNaN(distance)},
 		}
 
 		// Parse GPS coordinates if available
@@ -156,6 +160,14 @@ func FITFileToActivityTimeseries(data []byte) (*ActivityTimeseries, error) {
 	}
 
 	return &timeseries, nil
+}
+
+func sanitizeFloat(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+
+	return value
 }
 
 func sportToFitSport(sport Sport) (FITSport, error) {
