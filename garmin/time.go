@@ -2,6 +2,7 @@ package garmin
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -11,8 +12,25 @@ const (
 	dateTimeLayout = "2006-01-02 15:04:05"
 )
 
+var dateTimeLayouts = []string{
+	dateTimeLayout,
+	"2006-01-02T15:04:05.999999999",
+	time.RFC3339Nano,
+}
+
 func formatDate(t time.Time) string {
 	return t.Format(dateLayout)
+}
+
+func parseDateTime(value string, location *time.Location) (time.Time, error) {
+	for _, layout := range dateTimeLayouts {
+		parsed, err := time.ParseInLocation(layout, value, location)
+		if err == nil {
+			return parsed, nil
+		}
+	}
+
+	return time.Time{}, fmt.Errorf("unsupported Garmin date time format: %q", value)
 }
 
 // GarminGMTDateTime is a timestamp expressed in GMT without an offset suffix.
@@ -30,7 +48,7 @@ func (t *GarminGMTDateTime) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
-	parsed, err := time.ParseInLocation(dateTimeLayout, s, time.UTC)
+	parsed, err := parseDateTime(s, time.UTC)
 	if err != nil {
 		return err
 	}
@@ -63,11 +81,15 @@ func (t *GarminLocalDateTime) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
-	parsed, err := time.ParseInLocation(dateTimeLayout, s, time.UTC)
+	parsed, err := parseDateTime(s, time.UTC)
 	if err != nil {
 		return err
 	}
 
-	*t = GarminLocalDateTime(parsed)
+	*t = GarminLocalDateTime(time.Date(
+		parsed.Year(), parsed.Month(), parsed.Day(),
+		parsed.Hour(), parsed.Minute(), parsed.Second(), parsed.Nanosecond(),
+		time.UTC,
+	))
 	return nil
 }
