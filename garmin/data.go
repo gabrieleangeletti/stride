@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gabrieleangeletti/stride"
 )
@@ -152,6 +153,27 @@ type ActivityDetail struct {
 	DeviceDisplayUnits json.RawMessage      `json:"deviceDisplayUnitsDTO"`
 	DiveInfo           json.RawMessage      `json:"diveInfo"`
 	VideoGameInfo      json.RawMessage      `json:"videoGameInfo"`
+}
+
+func (a ActivityDetail) LastUpdateDate() (time.Time, bool, error) {
+	if len(a.Metadata) == 0 || string(a.Metadata) == "null" {
+		return time.Time{}, false, nil
+	}
+
+	var metadata struct {
+		LastUpdateDate GarminGMTDateTime `json:"lastUpdateDate"`
+	}
+
+	if err := json.Unmarshal(a.Metadata, &metadata); err != nil {
+		return time.Time{}, false, err
+	}
+
+	lastUpdateDate := metadata.LastUpdateDate.Time()
+	if lastUpdateDate.IsZero() {
+		return time.Time{}, false, nil
+	}
+
+	return lastUpdateDate, true, nil
 }
 
 func (a ActivityDetail) Sport() (stride.Sport, error) {
