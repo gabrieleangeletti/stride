@@ -387,3 +387,106 @@ func TestTrailWorkoutExport_RenderFormat(t *testing.T) {
 	assert.Equal(t, "segment_id,dist_m,end_elev_m,elev_gain_m,elev_loss_m,avg_grade_pct,moving_time_s,elapsed_time_s,avg_hr,avg_cadence", lines[1])
 	assert.Equal(t, "1,580,842,14,2,2.1,195,195,150,170", lines[2])
 }
+
+func TestSegmentTrailWorkout_ElevationHysteresis(t *testing.T) {
+	data := make([]stride.ActivityTimeseriesEntry, 21)
+	for i := range data {
+		altitude := 800.0
+		if i%2 == 1 {
+			altitude += 2.5
+		}
+		data[i] = stride.ActivityTimeseriesEntry{
+			Offset:   i * 4,
+			Distance: optUint32(uint32(i * 10)),
+			Altitude: optFloat(altitude),
+		}
+	}
+	ts := &stride.ActivityTimeseries{
+		StartTime: time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC),
+		Data:      data,
+	}
+	act := &stride.Activity{Sport: stride.SportTrailRunning, StartTime: ts.StartTime}
+
+	raw, err := stride.SegmentTrailWorkout(act, ts, stride.TrailSegmentationConfig{
+		ElevationWindowM:     1,
+		ElevationHysteresisM: 0.001,
+		RDLEpsilonM:          1000,
+		MinSegmentDistM:      1,
+		MaxSegmentDistM:      6000,
+	}, stride.TrailWorkoutMetadataOptions{})
+	require.NoError(t, err)
+	assert.Greater(t, raw.Metadata.TotalElevGainM, 20)
+	assert.Greater(t, raw.Metadata.TotalElevLossM, 20)
+
+	filtered, err := stride.SegmentTrailWorkout(act, ts, stride.TrailSegmentationConfig{
+		ElevationWindowM:     1,
+		ElevationHysteresisM: 3,
+		RDLEpsilonM:          1000,
+		MinSegmentDistM:      1,
+		MaxSegmentDistM:      6000,
+	}, stride.TrailWorkoutMetadataOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, filtered.Metadata.TotalElevGainM)
+	assert.Equal(t, 0, filtered.Metadata.TotalElevLossM)
+}
+
+func TestSegmentTrailWorkout_AuthoritativeElevationTarget(t *testing.T) {
+	ts := syntheticTimeseries(101, 10, 4, func(distance float64) float64 {
+		return 100 + distance*0.10
+	}, nil, nil)
+	act := &stride.Activity{Sport: stride.SportTrailRunning, StartTime: ts.StartTime}
+
+	targetGain := 80
+	targetLoss := 0
+	result, err := stride.SegmentTrailWorkout(act, ts, stride.TrailSegmentationConfig{
+		ElevationWindowM:     1,
+		ElevationHysteresisM: 3,
+		RDLEpsilonM:          1000,
+		MinSegmentDistM:      1,
+		MaxSegmentDistM:      6000,
+	}, stride.TrailWorkoutMetadataOptions{
+		TotalElevGainM: &targetGain,
+		TotalElevLossM: &targetLoss,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 80, result.Metadata.TotalElevGainM)
+	assert.Equal(t, 0, result.Metadata.TotalElevLossM)
+
+	sumGain := 0
+	for _, seg := range result.Segments {
+		sumGain += seg.ElevGainM
+	}
+	assert.Equal(t, targetGain, sumGain)
+}
+
+func TestSegmentTrailWorkout_AuthoritativeTargetFlatProfile(t *testing.T) {
+	ts := &stride.ActivityTimeseries{
+		StartTime: time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC),
+		Data: []stride.ActivityTimeseriesEntry{
+			{Offset: 0, Distance: optUint32(0), Altitude: optFloat(1000)},
+			{Offset: 40, Distance: optUint32(200), Altitude: optFloat(1000)},
+			{Offset: 80, Distance: optUint32(400), Altitude: optFloat(1000)},
+		},
+	}
+	act := &stride.Activity{Sport: stride.SportTrailRunning, StartTime: ts.StartTime}
+	targetGain := 50
+	targetLoss := 25
+
+	result, err := stride.SegmentTrailWorkout(act, ts, stride.TrailSegmentationConfig{
+		ElevationWindowM:     1,
+		ElevationHysteresisM: 3,
+		RDLEpsilonM:          1000,
+		MinSegmentDistM:      1,
+		MaxSegmentDistM:      6000,
+	}, stride.TrailWorkoutMetadataOptions{
+		TotalElevGainM: &targetGain,
+		TotalElevLossM: &targetLoss,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 50, result.Metadata.TotalElevGainM)
+	assert.Equal(t, 25, result.Metadata.TotalElevLossM)
+	require.Len(t, result.Segments, 1)
+	assert.Equal(t, 50, result.Segments[0].ElevGainM)
+	assert.Equal(t, 25, result.Segments[0].ElevLossM)
+	assert.Equal(t, 6.3, result.Segments[0].AvgGradePct)
+}

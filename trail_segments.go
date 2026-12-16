@@ -20,6 +20,7 @@ var (
 
 type TrailSegmentationConfig struct {
 	ElevationWindowM           float64
+	ElevationHysteresisM       float64
 	RDLEpsilonM                float64
 	MaxSegmentDistM            float64
 	LongWorkoutMaxSegmentDistM float64
@@ -33,6 +34,9 @@ func (c TrailSegmentationConfig) ApplyDefaults() TrailSegmentationConfig {
 
 	if config.ElevationWindowM == 0 {
 		config.ElevationWindowM = 20
+	}
+	if config.ElevationHysteresisM == 0 {
+		config.ElevationHysteresisM = 3
 	}
 	if config.RDLEpsilonM == 0 {
 		config.RDLEpsilonM = 18
@@ -64,6 +68,8 @@ type TrailWorkoutMetadataOptions struct {
 	PolesUsed          *bool
 	RPE1To10           *int
 	RightPeroneal0To10 *int
+	TotalElevGainM     *int
+	TotalElevLossM     *int
 }
 
 type TrailWorkoutMetadata struct {
@@ -81,6 +87,8 @@ type TrailWorkoutMetadata struct {
 	RightPeroneal0To10 *int    `json:"right_peroneal_0_to_10,omitempty"`
 }
 
+// EndElevM is the smoothed source altitude at the segment end.
+// When authoritative elevation totals are applied, elev_gain_m, elev_loss_m and avg_grade_pct are corrected independently, so end_elev_m differences may not equal elev_gain_m - elev_loss_m.
 type TrailWorkoutSegment struct {
 	SegmentID    int     `json:"segment_id"`
 	DistM        int     `json:"dist_m"`
@@ -157,8 +165,8 @@ func SegmentTrailWorkout(act *Activity, ts *ActivityTimeseries, config TrailSegm
 
 	spans = mergeTinySegments(subdivided, points, config.MinSegmentDistM, maxSegmentDist)
 
-	segments := buildTrailWorkoutSegments(spans, points)
-	metadata := buildTrailWorkoutMetadata(act, points, options)
+	segments := buildTrailWorkoutSegments(spans, points, config.ElevationHysteresisM, options.TotalElevGainM, options.TotalElevLossM)
+	metadata := buildTrailWorkoutMetadata(act, options, segments)
 
 	result := &TrailWorkoutExport{
 		Metadata: metadata,
@@ -613,11 +621,12 @@ func mergeTinySegments(spans []trailSpan, points []trailPoint, minDist, maxDist 
 	return spans
 }
 
-func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint) []TrailWorkoutSegment {
+func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint, hysteresis float64, totalGainTarget, totalLossTarget *int) []TrailWorkoutSegment {
 	segments := make([]TrailWorkoutSegment, len(spans))
 	rawDistances := make([]float64, len(spans))
 	rawGains := make([]float64, len(spans))
 	rawLosses := make([]float64, len(spans))
+	rawNetDeltas := make([]float64, len(spans))
 
 	for i, s := range spans {
 		seg := TrailWorkoutSegment{
@@ -630,8 +639,9 @@ func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint) []TrailWo
 			rawDistance = 0
 		}
 		rawDistances[i] = rawDistance
+		rawNetDeltas[i] = points[s.end].smoothed - points[s.start].smoothed
 
-		var gain, loss float64
+		gain, loss := elevationGainLoss(points, s.start, s.end, hysteresis)
 		var hrSum, hrWeight, cadenceSum, cadenceWeight float64
 		var movingTime, elapsedTime int
 
@@ -652,13 +662,6 @@ func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint) []TrailWo
 					cadenceWeight += float64(dt)
 				}
 			}
-
-			deltaAlt := points[j+1].smoothed - points[j].smoothed
-			if deltaAlt > 0 {
-				gain += deltaAlt
-			} else if deltaAlt < 0 {
-				loss -= deltaAlt
-			}
 		}
 
 		rawGains[i] = gain
@@ -678,6 +681,13 @@ func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint) []TrailWo
 		segments[i] = seg
 	}
 
+	if totalGainTarget != nil {
+		rawGains = applyElevationTarget(rawGains, rawNetDeltas, rawDistances, *totalGainTarget, true)
+	}
+	if totalLossTarget != nil {
+		rawLosses = applyElevationTarget(rawLosses, rawNetDeltas, rawDistances, *totalLossTarget, false)
+	}
+
 	dists := allocateRounded(rawDistances)
 	gains := allocateRounded(rawGains)
 	losses := allocateRounded(rawLosses)
@@ -694,6 +704,166 @@ func buildTrailWorkoutSegments(spans []trailSpan, points []trailPoint) []TrailWo
 	}
 
 	return segments
+}
+
+func elevationGainLoss(points []trailPoint, start, end int, hysteresis float64) (float64, float64) {
+	if end <= start {
+		return 0, 0
+	}
+
+	if hysteresis <= 0 {
+		var gain, loss float64
+		for j := start; j < end; j++ {
+			delta := points[j+1].smoothed - points[j].smoothed
+			if delta > 0 {
+				gain += delta
+			} else if delta < 0 {
+				loss -= delta
+			}
+		}
+		return gain, loss
+	}
+
+	anchor := points[start].smoothed
+	peak := anchor
+	valley := anchor
+	direction := 0
+	var gain, loss float64
+
+	for j := start + 1; j <= end; j++ {
+		value := points[j].smoothed
+		switch direction {
+		case 0:
+			if value > peak {
+				peak = value
+			}
+			if value < valley {
+				valley = value
+			}
+			if value-anchor >= hysteresis {
+				direction = 1
+				peak = value
+			} else if anchor-value >= hysteresis {
+				direction = -1
+				valley = value
+			}
+		case 1:
+			if value > peak {
+				peak = value
+			} else if peak-value >= hysteresis {
+				gain += peak - anchor
+				anchor = peak
+				direction = -1
+				valley = value
+			}
+		case -1:
+			if value < valley {
+				valley = value
+			} else if value-valley >= hysteresis {
+				loss += anchor - valley
+				anchor = valley
+				direction = 1
+				peak = value
+			}
+		}
+	}
+
+	finalValue := points[end].smoothed
+	switch direction {
+	case 1:
+		if finalValue > anchor {
+			gain += finalValue - anchor
+		}
+	case -1:
+		if anchor > finalValue {
+			loss += anchor - finalValue
+		}
+	}
+
+	return gain, loss
+}
+
+func applyElevationTarget(values, netDeltas, distances []float64, target int, isGain bool) []float64 {
+	if target < 0 {
+		target = 0
+	}
+	targetValue := float64(target)
+	total := sumFloats(values)
+	if total <= 0 {
+		if targetValue <= 0 {
+			return values
+		}
+		return allocateByWeights(distances, targetValue)
+	}
+	if targetValue >= total {
+		if math.Abs(targetValue-total) < 1e-9 {
+			return values
+		}
+		factor := targetValue / total
+		scaled := make([]float64, len(values))
+		for i, value := range values {
+			scaled[i] = value * factor
+		}
+		return scaled
+	}
+
+	reduction := total - targetValue
+	excess := make([]float64, len(values))
+	for i, value := range values {
+		var monotonic float64
+		if isGain {
+			monotonic = math.Max(0, netDeltas[i])
+		} else {
+			monotonic = math.Max(0, -netDeltas[i])
+		}
+		excess[i] = math.Max(0, value-monotonic)
+	}
+	totalExcess := sumFloats(excess)
+	if totalExcess >= reduction && totalExcess > 0 {
+		factor := reduction / totalExcess
+		scaled := make([]float64, len(values))
+		for i, value := range values {
+			scaled[i] = math.Max(0, value-excess[i]*factor)
+		}
+		return scaled
+	}
+
+	remainingTotal := total - totalExcess
+	if remainingTotal <= 0 {
+		return allocateByWeights(distances, targetValue)
+	}
+	factor := targetValue / remainingTotal
+	scaled := make([]float64, len(values))
+	for i, value := range values {
+		base := math.Max(0, value-excess[i])
+		scaled[i] = base * factor
+	}
+	return scaled
+}
+
+func sumFloats(values []float64) float64 {
+	total := 0.0
+	for _, value := range values {
+		total += value
+	}
+	return total
+}
+
+func allocateByWeights(weights []float64, target float64) []float64 {
+	scaled := make([]float64, len(weights))
+	total := sumFloats(weights)
+	if total > 0 {
+		for i, weight := range weights {
+			scaled[i] = target * weight / total
+		}
+		return scaled
+	}
+	if len(weights) > 0 {
+		for i := range scaled {
+			scaled[i] = target / float64(len(weights))
+		}
+	}
+	return scaled
 }
 
 func allocateRounded(values []float64) []int {
@@ -734,7 +904,7 @@ func allocateRounded(values []float64) []int {
 	return result
 }
 
-func buildTrailWorkoutMetadata(act *Activity, points []trailPoint, options TrailWorkoutMetadataOptions) TrailWorkoutMetadata {
+func buildTrailWorkoutMetadata(act *Activity, options TrailWorkoutMetadataOptions, segments []TrailWorkoutSegment) TrailWorkoutMetadata {
 	metadata := TrailWorkoutMetadata{
 		ActivityID:         options.ActivityID,
 		Date:               options.Date,
@@ -761,29 +931,13 @@ func buildTrailWorkoutMetadata(act *Activity, points []trailPoint, options Trail
 		}
 	}
 
-	var totalGain, totalLoss float64
-	totalMoving := 0
-	for i := 0; i < len(points)-1; i++ {
-		dt := points[i+1].offset - points[i].offset
-		if dt <= 0 {
-			continue
-		}
-		if points[i].moving {
-			totalMoving += dt
-		}
-		deltaAlt := points[i+1].smoothed - points[i].smoothed
-		if deltaAlt > 0 {
-			totalGain += deltaAlt
-		} else if deltaAlt < 0 {
-			totalLoss -= deltaAlt
-		}
+	for _, segment := range segments {
+		metadata.TotalDistM += segment.DistM
+		metadata.TotalElevGainM += segment.ElevGainM
+		metadata.TotalElevLossM += segment.ElevLossM
+		metadata.TotalMovingTimeS += segment.MovingTimeS
+		metadata.TotalElapsedTimeS += segment.ElapsedTimeS
 	}
-
-	metadata.TotalDistM = int(math.Round(points[len(points)-1].dist - points[0].dist))
-	metadata.TotalElevGainM = int(math.Round(totalGain))
-	metadata.TotalElevLossM = int(math.Round(totalLoss))
-	metadata.TotalMovingTimeS = totalMoving
-	metadata.TotalElapsedTimeS = points[len(points)-1].offset - points[0].offset
 
 	return metadata
 }
