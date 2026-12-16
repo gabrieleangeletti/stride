@@ -89,19 +89,24 @@ func ParseGPXFileFromMemory(data []byte) (*Activity, *ActivityTimeseries, error)
 		return nil, nil, fmt.Errorf("%w: %w", ErrFailedToParseGPXFile, err)
 	}
 
-	if len(gpxFile.Tracks) == 0 || len(gpxFile.Tracks[0].Segments) == 0 {
+	if len(gpxFile.Tracks) == 0 {
 		return nil, nil, ErrNoTracksOrSegments
 	}
 
-	track := gpxFile.Tracks[0]
-	segment := track.Segments[0]
-	points := segment.Points
+	points := make([]gpx.GPXPoint, 0)
+	sport := SportUnknown
+	for _, track := range gpxFile.Tracks {
+		if sport == SportUnknown {
+			sport = gpxNameToSport(track.Type, track.Name)
+		}
+		for _, segment := range track.Segments {
+			points = append(points, segment.Points...)
+		}
+	}
 
 	if len(points) == 0 {
 		return nil, nil, ErrNoTrackPoints
 	}
-
-	sport := gpxNameToSport(track.Type, track.Name)
 
 	startTime := points[0].Timestamp
 	endTime := points[len(points)-1].Timestamp

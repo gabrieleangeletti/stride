@@ -391,6 +391,10 @@ func (s *ActivityStream) ToTimeseries(startTime time.Time) (*stride.ActivityTime
 			data.Velocity = stride.Optional[uint16]{Value: uint16(s.VelocitySmooth.Data[i]), Valid: s.VelocitySmooth.Data[i] > 0}
 		}
 
+		if i < len(s.Moving.Data) {
+			data.Paused = !s.Moving.Data[i]
+		}
+
 		if i < len(s.LatLng.Data) {
 			latlng := s.LatLng.Data[i]
 			data.Latitude = stride.Optional[float64]{Value: latlng[0], Valid: latlng[0] != 0 || latlng[1] != 0}

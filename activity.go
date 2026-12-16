@@ -109,6 +109,7 @@ type ActivityTimeseriesEntry struct {
 	Velocity  Optional[uint16]
 	Latitude  Optional[float64]
 	Longitude Optional[float64]
+	Paused    bool
 }
 
 func (a ActivityTimeseriesEntry) IsEmpty() bool {

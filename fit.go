@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/muktihari/fit/decoder"
@@ -118,37 +119,55 @@ func CreateFITFileInMemory(data *Activity, ts *ActivityTimeseries, sport Sport) 
 }
 
 func FITFileToActivityTimeseries(data []byte) (*ActivityTimeseries, error) {
-	dec := decoder.New(bytes.NewReader(data))
-
-	fit, err := dec.Decode()
+	_, timeseries, err := ParseFITFileFromMemory(data)
 	if err != nil {
 		return nil, err
 	}
 
-	activity := filedef.NewActivity(fit.Messages...)
+	return timeseries, nil
+}
 
-	startTime := activity.Sessions[0].StartTime
+func ParseFITFileFromMemory(data []byte) (*Activity, *ActivityTimeseries, error) {
+	dec := decoder.New(bytes.NewReader(data))
 
-	timeseries := ActivityTimeseries{
-		StartTime: startTime,
-		Data:      make([]ActivityTimeseriesEntry, 0),
+	fit, err := dec.Decode()
+	if err != nil {
+		return nil, nil, err
 	}
 
-	for _, record := range activity.Records {
-		speed := record.SpeedScaled()
-		altitude := record.AltitudeScaled()
+	activityFile := filedef.NewActivity(fit.Messages...)
+	if len(activityFile.Records) == 0 {
+		return nil, nil, ErrNoTrackPoints
+	}
+
+	startTime := activityFile.Records[0].Timestamp
+	if len(activityFile.Sessions) > 0 && !activityFile.Sessions[0].StartTime.IsZero() {
+		startTime = activityFile.Sessions[0].StartTime
+	}
+
+	pausedIntervals := buildFITPausedIntervals(activityFile.Events)
+
+	timeseries := &ActivityTimeseries{
+		StartTime: startTime,
+		Data:      make([]ActivityTimeseriesEntry, 0, len(activityFile.Records)),
+	}
+
+	for _, record := range activityFile.Records {
+		speed, hasSpeed := firstValidFloat(record.EnhancedSpeedScaled(), record.SpeedScaled())
+		altitude, hasAltitude := firstValidFloat(record.EnhancedAltitudeScaled(), record.AltitudeScaled())
 		distance := record.DistanceScaled()
+		cadence, hasCadence := fitRecordCadence(record)
 
 		entry := ActivityTimeseriesEntry{
 			Offset:    int(record.Timestamp.Unix() - startTime.Unix()),
-			HeartRate: Optional[uint8]{Value: record.HeartRate, Valid: record.HeartRate > 0},
-			Cadence:   Optional[uint8]{Value: record.Cadence, Valid: record.Cadence > 0},
-			Velocity:  Optional[uint16]{Value: uint16(sanitizeFloat(speed)), Valid: !math.IsNaN(speed)},
-			Altitude:  Optional[float64]{Value: sanitizeFloat(altitude), Valid: !math.IsNaN(altitude)},
+			HeartRate: Optional[uint8]{Value: record.HeartRate, Valid: record.HeartRate > 0 && record.HeartRate != 255},
+			Cadence:   Optional[uint8]{Value: cadence, Valid: hasCadence},
+			Velocity:  Optional[uint16]{Value: uint16(sanitizeFloat(speed)), Valid: hasSpeed},
+			Altitude:  Optional[float64]{Value: sanitizeFloat(altitude), Valid: hasAltitude},
 			Distance:  Optional[uint32]{Value: uint32(sanitizeFloat(distance)), Valid: !math.IsNaN(distance)},
+			Paused:    isTimePaused(record.Timestamp, pausedIntervals),
 		}
 
-		// Parse GPS coordinates if available
 		if !math.IsNaN(record.PositionLatDegrees()) && !math.IsNaN(record.PositionLongDegrees()) {
 			lat := record.PositionLatDegrees()
 			lon := record.PositionLongDegrees()
@@ -159,7 +178,155 @@ func FITFileToActivityTimeseries(data []byte) (*ActivityTimeseries, error) {
 		timeseries.Data = append(timeseries.Data, entry)
 	}
 
-	return &timeseries, nil
+	activity := &Activity{
+		StartTime: startTime,
+		Sport:     SportUnknown,
+	}
+
+	if len(activityFile.Sessions) > 0 {
+		session := activityFile.Sessions[0]
+		activity.Sport = fitSportToSport(session.Sport, session.SubSport)
+		activity.ElapsedTime = scaledToUint32(session.TotalElapsedTimeScaled())
+		activity.MovingTime = scaledToUint32(session.TotalMovingTimeScaled())
+		activity.Distance = scaledToUint32(session.TotalDistanceScaled())
+	}
+
+	return activity, timeseries, nil
+}
+
+func fitRecordCadence(record *mesgdef.Record) (uint8, bool) {
+	if value := record.Cadence256Scaled(); !math.IsNaN(value) && !math.IsInf(value, 0) && value > 0 {
+		rounded := int(math.Round(value))
+		if rounded > 255 {
+			rounded = 255
+		}
+		return uint8(rounded), true
+	}
+
+	if record.Cadence == 0 || record.Cadence == 255 {
+		return 0, false
+	}
+
+	value := float64(record.Cadence)
+	if fractional := record.FractionalCadenceScaled(); !math.IsNaN(fractional) && !math.IsInf(fractional, 0) {
+		value += fractional
+	}
+	rounded := int(math.Round(value))
+	if rounded > 255 {
+		rounded = 255
+	}
+	return uint8(rounded), true
+}
+
+func firstValidFloat(values ...float64) (float64, bool) {
+	for _, value := range values {
+		if !math.IsNaN(value) && !math.IsInf(value, 0) {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+func scaledToUint32(value float64) uint32 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0
+	}
+	return uint32(value)
+}
+
+type fitPausedInterval struct {
+	start time.Time
+	end   time.Time
+}
+
+func buildFITPausedIntervals(events []*mesgdef.Event) []fitPausedInterval {
+	sorted := append([]*mesgdef.Event(nil), events...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].Timestamp.Before(sorted[j].Timestamp)
+	})
+
+	intervals := make([]fitPausedInterval, 0)
+	paused := false
+	var pauseStart time.Time
+
+	for _, event := range sorted {
+		if event == nil || event.Event != typedef.EventTimer || event.Timestamp.IsZero() {
+			continue
+		}
+
+		switch event.EventType {
+		case typedef.EventTypeStop, typedef.EventTypeStopAll, typedef.EventTypeStopDisable, typedef.EventTypeStopDisableAll:
+			if !paused {
+				paused = true
+				pauseStart = event.Timestamp
+			}
+		case typedef.EventTypeStart:
+			if paused {
+				if event.Timestamp.After(pauseStart) {
+					intervals = append(intervals, fitPausedInterval{start: pauseStart, end: event.Timestamp})
+				}
+				paused = false
+			}
+		}
+	}
+
+	if paused {
+		intervals = append(intervals, fitPausedInterval{start: pauseStart})
+	}
+
+	return intervals
+}
+
+func isTimePaused(timestamp time.Time, intervals []fitPausedInterval) bool {
+	if timestamp.IsZero() {
+		return false
+	}
+	for _, interval := range intervals {
+		if timestamp.Before(interval.start) {
+			return false
+		}
+		if interval.end.IsZero() || timestamp.Before(interval.end) {
+			return true
+		}
+	}
+	return false
+}
+
+func fitSportToSport(sport typedef.Sport, subSport typedef.SubSport) Sport {
+	switch sport {
+	case typedef.SportCycling:
+		if subSport == typedef.SubSportGravelCycling {
+			return SportGravelCycling
+		}
+		return SportCycling
+	case typedef.SportRunning:
+		if subSport == typedef.SubSportTrail {
+			return SportTrailRunning
+		}
+		return SportRunning
+	case typedef.SportHiking:
+		return SportHiking
+	case typedef.SportFitnessEquipment:
+		if subSport == typedef.SubSportElliptical {
+			return SportElliptical
+		}
+		if subSport == typedef.SubSportStairClimbing {
+			return SportStairStepper
+		}
+		return SportUnknown
+	case typedef.SportInlineSkating:
+		return SportInlineSkating
+	case typedef.SportKayaking:
+		return SportKayaking
+	case typedef.SportRockClimbing:
+		return SportRockClimbing
+	case typedef.SportSurfing:
+		return SportSurfing
+	case typedef.SportSwimming:
+		return SportSwimming
+	default:
+		return SportUnknown
+	}
 }
 
 func sanitizeFloat(value float64) float64 {
